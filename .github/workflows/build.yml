@@ -1,0 +1,137 @@
+# Lives in the PUBLIC repo <owner>/logwork-releases as .github/workflows/build.yml
+# (this copy in the private repo is the source of truth; see mobile/README.md).
+#
+# Builds the Log Work Android app from the PRIVATE repo <owner>/team-hub and publishes the
+# APK here, where anyone can download it. Actions minutes are free and unlimited in public
+# repos, so this works without any GitHub billing. The code is fetched with a read-only token
+# and is never published; only the APK, its release notes and version.json are.
+#
+# Secret needed in this repo: SOURCE_TOKEN = fine-grained token, repository team-hub only,
+# Contents: Read-only. Optional: GIST_TOKEN (gist scope) also updates the old update note
+# that app 1.3 reads.
+name: Build Log Work
+
+on:
+  schedule:
+    - cron: '17 * * * *'   # hourly: builds only when mobile/ changed in the private repo
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if nothing changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_REPO: ${{ github.repository_owner }}/team-hub
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pub
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          fetch-depth: 50
+
+      - name: Anything new?
+        id: plan
+        run: |
+          head=$(git -C src log -1 --format=%H -- mobile)
+          last=$(jq -r '.commit // ""' pub/version.json 2>/dev/null || true)
+          lastcode=$(jq -r '.versionCode // 3' pub/version.json 2>/dev/null || echo 3)
+          if [ "$head" = "$last" ] && [ "${{ inputs.force }}" != "true" ]; then
+            echo "No app changes since 1.$lastcode; nothing to build."; echo "build=no" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          n=$((lastcode + 1))
+          echo "Building 1.$n"
+          echo "build=yes" >> "$GITHUB_OUTPUT"
+          echo "n=$n" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.plan.outputs.build == 'yes'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src/mobile/package-lock.json
+
+      - uses: actions/setup-java@v4
+        if: steps.plan.outputs.build == 'yes'
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Build the APK
+        if: steps.plan.outputs.build == 'yes'
+        working-directory: src/mobile
+        env:
+          N: ${{ steps.plan.outputs.n }}
+          VITE_VERSION_CODE: ${{ steps.plan.outputs.n }}
+          VITE_UPDATE_URL: https://raw.githubusercontent.com/${{ github.repository }}/main/version.json
+        run: |
+          npm ci --no-fund --no-audit
+          npm run build
+          npx cap add android
+          npx --yes @capacitor/assets@3 generate --android --iconBackgroundColor '#2f5bd3' --iconBackgroundColorDark '#2f5bd3'
+          npx cap sync android
+          sed -i -E "s/versionCode [0-9]+/versionCode $N/; s/versionName \"[^\"]*\"/versionName \"1.$N\"/" android/app/build.gradle
+          # Always the same signing key, or Android refuses to update ("App not installed").
+          ks="$PWD/signing/debug.keystore"
+          (cd android && ./gradlew assembleDebug --no-daemon -q \
+            -Pandroid.injected.signing.store.file="$ks" -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=androiddebugkey -Pandroid.injected.signing.key.password=android)
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          "$signer" verify --print-certs "$apk" > certs.txt
+          grep -qi "SHA-256 digest: 77bdd352b3005b490d9b858c7ffe002dc406d1724f93f0d9f213e3f3d710c2b5" certs.txt \
+            || { echo "::error::APK is not signed with the Log Work key"; exit 1; }
+          cp "$apk" "$GITHUB_WORKSPACE/LogWork-1.$N.apk"
+
+      - name: Publish the release and version note
+        if: steps.plan.outputs.build == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          N: ${{ steps.plan.outputs.n }}
+          HEAD: ${{ steps.plan.outputs.head }}
+        run: |
+          repo=${{ github.repository }}
+          # User-facing changes, without housekeeping commits.
+          git -C src log -15 --no-merges --format='%s' -- mobile | grep -Ev '^(chore|docs|test|ci|style|build|config)(\(|:)' \
+            | sed -E 's/^[a-z]+(\([^)]*\))?!?: //; s/^./\U&/' | head -8 > changes.txt || true
+          {
+            echo "Open this page on your Android phone and tap **LogWork-1.$N.apk** to install or update."
+            echo; echo "Recent changes:"; sed 's/^/- /' changes.txt
+          } > notes.md
+          gh release create "logwork-1.$N" "LogWork-1.$N.apk" --repo "$repo" \
+            --title "Log Work for Android 1.$N" --notes-file notes.md --latest
+          jq -n --argjson code "$N" --arg name "1.$N" --arg commit "$HEAD" \
+            --argjson notes "$(jq -R . changes.txt | jq -s .)" \
+            --arg apk "https://github.com/$repo/releases/download/logwork-1.$N/LogWork-1.$N.apk" \
+            --arg page "https://github.com/$repo/releases/tag/logwork-1.$N" \
+            '{versionCode:$code, versionName:$name, apkUrl:$apk, releaseUrl:$page, notes:$notes, commit:$commit}' > pub/version.json
+          cat pub/version.json
+          cd pub
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json && git commit -qm "Log Work 1.$N" && git push -q
+          # Apps up to 1.3 read the old gist note; keep it current if the token is here.
+          if [ -n "$GIST_TOKEN" ]; then
+            id=$(GH_TOKEN="$GIST_TOKEN" gh api /gists --paginate -q '.[] | select(.files["logwork-version.json"]) | .id' | head -1)
+            if [ -n "$id" ]; then
+              jq -n --rawfile c version.json '{files:{"logwork-version.json":{content:$c}}}' \
+                | GH_TOKEN="$GIST_TOKEN" gh api -X PATCH "/gists/$id" --input - -q .id
+            fi
+          fi
