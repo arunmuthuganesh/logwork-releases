@@ -1,0 +1,11 @@
+{
+  "versionCode": 4,
+  "versionName": "1.4",
+  "apkUrl": "https://github.com/arunmuthuganesh/logwork-releases/releases/download/logwork-1.4/LogWork-1.4.apk",
+  "releaseUrl": "https://github.com/arunmuthuganesh/logwork-releases/releases/tag/logwork-1.4",
+  "notes": [
+    "Add calendar, creating tasks, 7h and update checks",
+    "Add Log Work, an Android app for logging time"
+  ],
+  "commit": "13605039a6553d589838f0608f876e8bce34010c"
+}
